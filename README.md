@@ -42,3 +42,7 @@ Add these variables to the GitHub environment:
 | `WINDOWS_SIGNING_ENABLED` | `true` after the profile and OIDC are configured |
 
 The signing job verifies Authenticode on both downloads before publishing. The Inno Setup uninstaller generated during installation is outside this signing step.
+
+## License
+
+Logi Battery Tray is licensed under the [MIT License](LICENSE).
