@@ -1,0 +1,125 @@
+name: Windows installer
+
+on:
+  pull_request:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    tags: ['v*.*.*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '8.0.x'
+      - name: Publish WinUI desktop app
+        run: >
+          dotnet publish src/LogiBatteryTray/LogiBatteryWinUI.csproj
+          -c Release -r win-x64 --self-contained true
+          -p:PublishSingleFile=true -p:IncludeAllContentForSelfExtract=true
+          -p:EnableCompressionInSingleFile=true -p:DebugType=None
+          -o dist/app
+      - name: Build installer
+        run: |
+          $version = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME.Substring(1) } else { '0.0.0' }
+          ./installer/Build-Installer.ps1 -Version $version
+      - name: Verify install and uninstall
+        run: |
+          $target = Join-Path $env:RUNNER_TEMP 'Logi Battery Tray Test'
+          $setup = (Resolve-Path 'dist/installer/LogiBatteryTray-Setup-x64.exe').Path
+          $flags = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=`"$target`" /TASKS= /LOG=`"$env:RUNNER_TEMP\setup.log`""
+          $install = Start-Process -FilePath $setup -ArgumentList $flags -Wait -PassThru
+          if ($install.ExitCode -ne 0) {
+            Get-Content "$env:RUNNER_TEMP/setup.log" -Tail 60
+            throw "Installer exited with $($install.ExitCode)."
+          }
+          $installed = Join-Path $target 'LogiBatteryTray-WinUI.exe'
+          if ((Get-FileHash $installed).Hash -ne (Get-FileHash 'dist/app/LogiBatteryTray-WinUI.exe').Hash) {
+            throw 'The installed app differs from the published executable.'
+          }
+          $uninstall = Start-Process -FilePath (Join-Path $target 'unins000.exe') -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -Wait -PassThru
+          if ($uninstall.ExitCode -ne 0 -or (Test-Path $installed)) {
+            throw 'Uninstall did not remove the application.'
+          }
+      - uses: actions/upload-artifact@v6
+        with:
+          name: windows-x64
+          path: |
+            dist/app/LogiBatteryTray-WinUI.exe
+            dist/installer/LogiBatteryTray-Setup-x64.exe
+          compression-level: 0
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    needs: build
+    runs-on: windows-2025
+    timeout-minutes: 20
+    environment: windows-release
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: windows-x64
+          path: dist
+      - name: Sign in to Azure with OIDC
+        if: vars.WINDOWS_SIGNING_ENABLED == 'true'
+        uses: azure/login@v3
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Sign the application
+        if: vars.WINDOWS_SIGNING_ENABLED == 'true'
+        uses: azure/artifact-signing-action@v2
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE }}
+          files: ${{ github.workspace }}\dist\app\LogiBatteryTray-WinUI.exe
+      - name: Rebuild installer with the signed application
+        if: vars.WINDOWS_SIGNING_ENABLED == 'true'
+        run: ./installer/Build-Installer.ps1 -Version $env:GITHUB_REF_NAME.Substring(1)
+      - name: Sign the installer
+        if: vars.WINDOWS_SIGNING_ENABLED == 'true'
+        uses: azure/artifact-signing-action@v2
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE }}
+          files: ${{ github.workspace }}\dist\installer\LogiBatteryTray-Setup-x64.exe
+      - name: Verify signatures and publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WINDOWS_SIGNING_ENABLED: ${{ vars.WINDOWS_SIGNING_ENABLED }}
+        run: |
+          $assets = @('dist/installer/LogiBatteryTray-Setup-x64.exe', 'dist/app/LogiBatteryTray-WinUI.exe')
+          $checksums = foreach ($asset in $assets) {
+            if ($env:WINDOWS_SIGNING_ENABLED -eq 'true' -and (Get-AuthenticodeSignature $asset).Status -ne 'Valid') {
+              throw "Authenticode verification failed for $asset."
+            }
+            $hash = (Get-FileHash $asset -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $(Split-Path $asset -Leaf)"
+          }
+          $checksums | Set-Content dist/SHA256SUMS.txt -Encoding ascii
+          $notes = if ($env:WINDOWS_SIGNING_ENABLED -eq 'true') {
+            'The installer and portable executable are Authenticode-signed.'
+          } else {
+            'The installer and portable executable are unsigned. Windows may show a SmartScreen warning.'
+          }
+          gh release create $env:GITHUB_REF_NAME @assets dist/SHA256SUMS.txt --repo $env:GITHUB_REPOSITORY --verify-tag --title "Logi Battery Tray $env:GITHUB_REF_NAME" --notes "Windows 11 x64. $notes"
+          if ($LASTEXITCODE -ne 0) { throw 'GitHub release creation failed.' }
