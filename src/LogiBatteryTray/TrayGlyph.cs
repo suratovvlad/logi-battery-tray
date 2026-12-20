@@ -12,7 +12,7 @@ internal static class TrayGlyph
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool DestroyIcon(IntPtr handle);
 
-    internal static Icon Create(int?[] values, int?[] current)
+    internal static Icon Create(BatteryDevice mouse, BatteryDevice keyboard)
     {
         bool light = Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
             "SystemUsesLightTheme", 0) is int theme && theme == 1;
@@ -22,7 +22,8 @@ internal static class TrayGlyph
         canvas.SmoothingMode = SmoothingMode.AntiAlias;
         for (int row = 0; row < 2; row++)
         {
-            Color signal = values[row] <= App.LowBatteryPercent
+            BatteryDevice device = row == 0 ? mouse : keyboard;
+            Color signal = device?.Reading?.IsLow == true
                 ? (light ? Color.Firebrick : Color.Salmon) : ink;
             using var outline = new Pen(signal, 2);
             using var terminal = new SolidBrush(signal);
@@ -32,9 +33,9 @@ internal static class TrayGlyph
             using GraphicsPath tip = Round(new RectangleF(28, y + 2.5f, 2.5f, 4.5f), 1.5f);
             canvas.FillPath(terminal, tip);
 
-            if (values[row] is int percent)
+            if (device?.Reading?.IconFill is int percent)
             {
-                Color fill = !current[row].HasValue ? Color.FromArgb(136, signal) : signal;
+                Color fill = device.IsLastKnown ? Color.FromArgb(136, signal) : signal;
                 float width = 19.5f * percent / 100;
                 if (width > 0)
                 {

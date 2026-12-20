@@ -1,10 +1,14 @@
 # Logi Battery Tray
 
-A Windows 11 tray utility for the Logitech M720 mouse and K850 keyboard connected to a Logitech Unifying USB receiver. It reads battery levels directly from the receiver over HID++.
+A Windows 11 tray utility that discovers compatible Logitech mice and keyboards over Unifying, Bolt, LIGHTSPEED, and Bluetooth. Battery data comes from the receiver over HID++ or from Windows for a connected Bluetooth device.
 
 [Download the Windows x64 installer](https://github.com/suratovvlad/logi-battery-tray/releases/latest/download/LogiBatteryTray-Setup-x64.exe) · [All releases](https://github.com/suratovvlad/logi-battery-tray/releases)
 
-Click the tray icon to show or hide the WinUI 3 panel. The upper battery is the mouse and the lower battery is the keyboard. An outline turns red when that device reaches 15% or less. Readings update once a minute, and the panel has a manual refresh button. A sleeping device shows its last known level if the app has received one in the current session.
+Click the tray icon to show or hide the WinUI 3 panel. The panel lists detected mice and keyboards and their connection types. Choose a device in **Tray mouse** or **Tray keyboard** to pin it. **Automatic** picks an available device of the matching type. The upper battery is the mouse and the lower battery is the keyboard. An outline turns red at 15% or below, or when a device reports a low or critical battery state.
+
+Readings update once a minute, and the panel has a manual refresh button. Devices that provide only a charge state show that state. Percentages prefixed with `~` are estimates based on the battery voltage. A sleeping device shows its last known level if the app has received one in the current session.
+
+Unifying is tested with M720 Triathlon and K850. Bolt, LIGHTSPEED, and Bluetooth support depends on the receiver, device firmware, and whether a charge reading is available. The Bluetooth list excludes disconnected Windows pairings.
 
 The installer runs per user and includes the required runtimes. Releases also offer a portable executable and SHA-256 checksums. The tray icon may appear in the hidden-icons area near the clock. The app can run alongside Logi Options+.
 

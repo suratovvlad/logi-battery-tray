@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.UI.Dispatching;
@@ -17,8 +19,11 @@ public partial class App : Application
     private const string ShowEventName = @"Local\LogiBatteryTray.WinUI.Show";
     private const string StartupKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private const string StartupName = "LogiBatteryTray";
-    private readonly int?[] latest = new int?[2];
-    private readonly int?[] live = new int?[2];
+    private const string DeviceSelectionKey = @"Software\LogiBatteryTray";
+    private readonly Dictionary<string, BatteryReading> previous = new(StringComparer.Ordinal);
+    private BatteryDevice[] devices = [];
+    private string mouseSelection;
+    private string keyboardSelection;
     private Mutex instance;
     private EventWaitHandle showEvent;
     private RegisteredWaitHandle showRegistration;
@@ -47,6 +52,11 @@ public partial class App : Application
         }
 
         dispatcher = DispatcherQueue.GetForCurrentThread();
+        using (var settings = Registry.CurrentUser.OpenSubKey(DeviceSelectionKey))
+        {
+            mouseSelection = settings?.GetValue("Mouse") as string;
+            keyboardSelection = settings?.GetValue("Keyboard") as string;
+        }
         showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ShowEventName);
         showRegistration = ThreadPool.RegisterWaitForSingleObject(showEvent,
             (_, _) => dispatcher.TryEnqueue(ShowPanel), null, Timeout.Infinite, false);
@@ -82,10 +92,11 @@ public partial class App : Application
             panel.RefreshButton.Click += (_, _) => _ = RefreshAsync();
             panel.ExitButton.Click += (_, _) => Shutdown();
             panel.Startup.Click += (_, _) => ChangeStartup();
+            panel.DeviceSelected += SaveSelection;
         }
 
         panel.Startup.IsChecked = ReadStartup();
-        panel.Apply(latest, live, refreshing);
+        panel.Apply(devices, mouseSelection, keyboardSelection, refreshing);
         Rectangle bounds = tray.GetBounds();
         Point anchor = bounds.IsEmpty ? Forms.Cursor.Position : new Point(bounds.Left + bounds.Width / 2, bounds.Bottom);
         panel.OpenNear(anchor);
@@ -105,16 +116,24 @@ public partial class App : Application
             return;
 
         refreshing = true;
-        panel?.Apply(latest, live, refreshing);
+        panel?.Apply(devices, mouseSelection, keyboardSelection, refreshing);
         try
         {
-            int?[] sample = await Task.Run((Func<int?[]>)UnifyingBattery.Read);
+            Task<IList<BatteryDevice>> receiver = Task.Run(ReceiverBattery.Read);
+            Task<IList<BatteryDevice>> bluetooth = Task.Run(BluetoothBattery.ReadAsync);
+            IList<BatteryDevice>[] readings = await Task.WhenAll(receiver, bluetooth);
+            BatteryDevice[] sample = readings.SelectMany(items => items)
+                .OrderBy(item => item.Kind).ThenBy(item => item.Name, StringComparer.CurrentCultureIgnoreCase)
+                .ThenBy(item => item.Id, StringComparer.Ordinal).DistinctBy(item => item.Id).ToArray();
             for (int i = 0; i < sample.Length; i++)
             {
-                live[i] = sample[i];
-                if (sample[i].HasValue)
-                    latest[i] = sample[i];
+                BatteryDevice item = sample[i];
+                if (item.Reading is BatteryReading reading)
+                    previous[item.Id] = reading;
+                else if (previous.TryGetValue(item.Id, out reading))
+                    sample[i] = item with { Reading = reading, IsLastKnown = true };
             }
+            devices = sample;
         }
         finally
         {
@@ -128,23 +147,58 @@ public partial class App : Application
         if (exiting)
             return;
 
-        Icon next = TrayGlyph.Create(latest, live);
-        tray.Update(next, Hint("M720", 0) + "\n" + Hint("K850", 1));
+        BatteryDevice mouse = Selected(DeviceKind.Mouse, mouseSelection);
+        BatteryDevice keyboard = Selected(DeviceKind.Keyboard, keyboardSelection);
+        Icon next = TrayGlyph.Create(mouse, keyboard);
+        tray.Update(next, Hint("Mouse", mouse) + "\n" + Hint("Keyboard", keyboard));
         icon?.Dispose();
         icon = next;
-        panel?.Apply(latest, live, refreshing);
+        panel?.Apply(devices, mouseSelection, keyboardSelection, refreshing);
     }
 
-    private string Hint(string name, int index)
+    private BatteryDevice Selected(DeviceKind kind, string id)
     {
-        if (latest[index] is not int value)
-            return $"{name} · No reading";
+        if (id != null)
+            return devices.FirstOrDefault(device => device.Kind == kind && device.Id == id);
 
-        string low = value <= LowBatteryPercent ? " · Low battery" : "";
-        string stale = live[index].HasValue ? "" : " (last known)";
-        return $"{name} · {value}%{low}{stale}";
+        return devices.Where(device => device.Kind == kind)
+            .OrderBy(device => device.Reading != null && !device.IsLastKnown ? 0 : device.Reading != null ? 1 : 2)
+            .ThenBy(device => device.Connection == Connection.Bluetooth)
+            .FirstOrDefault();
     }
 
+    private static string Hint(string kind, BatteryDevice device)
+    {
+        if (device == null)
+            return $"{kind} · Unavailable";
+
+        string name = device.Name.Length <= 24 ? device.Name : device.Name[..23] + "…";
+        string hint = $"{name} · {device.ReadingText}" + (device.Reading?.IsLow == true ? " · Low" : "");
+        return hint.Length <= 62 ? hint : hint[..61] + "…";
+    }
+
+    private void SaveSelection(DeviceKind kind, string id)
+    {
+        string valueName = kind == DeviceKind.Mouse ? "Mouse" : "Keyboard";
+        try
+        {
+            using var key = Registry.CurrentUser.CreateSubKey(DeviceSelectionKey);
+            if (id == null)
+                key.DeleteValue(valueName, false);
+            else
+                key.SetValue(valueName, id);
+        }
+        catch (Exception error) when (error is UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            panel.Status.Text = "Couldn't save the selection for next time";
+        }
+
+        if (kind == DeviceKind.Mouse)
+            mouseSelection = id;
+        else
+            keyboardSelection = id;
+        UpdatePresentation();
+    }
     private bool ReadStartup()
     {
         using var key = Registry.CurrentUser.OpenSubKey(StartupKey);
